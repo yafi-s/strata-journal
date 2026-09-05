@@ -81,7 +81,7 @@ flowchart LR
 ## Evidence
 
 - [File format and crash model](docs/DESIGN.md)
-- [Recovery tests](tests/recovery.rs)
+- [Recovery tests](tests/recovery.rs) and [isolated process-kill test](tests/crash.rs)
 - [Measured batch-size tradeoffs](docs/BENCHMARKS.md)
 - [Review guide](docs/REVIEW.md)
 

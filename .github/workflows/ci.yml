@@ -5,6 +5,7 @@ permissions:
 jobs:
   storage:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         rust: ['1.85.0', stable]

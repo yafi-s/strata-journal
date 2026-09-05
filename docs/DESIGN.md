@@ -77,3 +77,8 @@ A chunked snapshot format would remove the 16 MiB compaction ceiling. Doing that
 correctly requires an explicit snapshot commit marker or generation manifest so
 recovery cannot mistake a partially written collection of chunks for a complete
 snapshot. Replication and MVCC would be separate architectural changes.
+
+Process-spawning crash tests use a separate executable from rapid lock reopen
+tests. On Unix, a child can transiently inherit a file description before exec;
+the inherited reference can keep an advisory lock alive after the parent closes
+its own descriptor. Applications should treat `WouldBlock` as ownership contention.

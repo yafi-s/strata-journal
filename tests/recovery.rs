@@ -1,7 +1,5 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use strata_journal::{Mutation, Store};
 
@@ -177,52 +175,4 @@ fn io_failure_poisons_handle() {
     assert!(s.write_batch(vec![put("after", "no")]).is_err());
     drop(s);
     assert!(Store::open(&t.0).unwrap().get(b"before").unwrap().is_some());
-}
-
-#[test]
-#[ignore = "subprocess helper invoked by kill_writer test"]
-fn crash_child() {
-    let dir = std::env::var("STRATA_CRASH_DIR").unwrap();
-    let mut s = Store::open(dir).unwrap();
-    for i in 1..100000 {
-        s.write_batch(vec![
-            put(&format!("a/{i:08}"), "yes"),
-            put(&format!("b/{i:08}"), "yes"),
-        ])
-        .unwrap();
-        println!("ACK {i}");
-        std::io::stdout().flush().unwrap();
-    }
-}
-
-#[test]
-fn kill_writer_preserves_acknowledged_atomic_batches_and_releases_lock() {
-    let t = Temp::new();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "crash_child", "--ignored", "--nocapture"])
-        .env("STRATA_CRASH_DIR", &t.0)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut acknowledged = 0;
-    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-        let line = line.unwrap();
-        if let Some(value) = line.strip_prefix("ACK ") {
-            acknowledged = value.parse::<u64>().unwrap();
-            if acknowledged >= 20 {
-                break;
-            }
-        }
-    }
-    child.kill().unwrap();
-    child.wait().unwrap();
-    assert!(acknowledged >= 20);
-    let s = Store::open(&t.0).unwrap();
-    let stats = s.stats().unwrap();
-    assert!(stats.sequence >= acknowledged);
-    assert_eq!(stats.keys as u64, stats.sequence * 2);
-    for i in 1..=stats.sequence {
-        assert!(s.get(format!("a/{i:08}").as_bytes()).unwrap().is_some());
-        assert!(s.get(format!("b/{i:08}").as_bytes()).unwrap().is_some());
-    }
 }
