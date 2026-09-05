@@ -1,0 +1,21 @@
+[package]
+name = "strata-journal"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "A checksummed, crash-recoverable transactional key-value journal"
+license = "MIT"
+repository = "https://github.com/yafi-s/strata-journal"
+
+[dependencies]
+
+[[bin]]
+name = "strata"
+path = "src/main.rs"
+
+[[bench]]
+name = "journal"
+harness = false
+
+[profile.release]
+lto = "thin"
