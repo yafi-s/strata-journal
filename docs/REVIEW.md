@@ -22,5 +22,5 @@ A substantive extension is chunked snapshots. Write down the recovery state
 machine first, then enumerate every publication boundary before changing the
 format. Keep the old decoder tests and add compatibility fixtures.
 
-Built with AI assistance. Reproduce the tests and implement an extension you can
-explain before using the project as an interview centerpiece.
+Reproduce the tests and implement an extension you can explain before using the
+project as an interview centerpiece.
