@@ -1,5 +1,7 @@
 # strata-journal
 
+[![CI](https://github.com/yafi-s/strata-journal/actions/workflows/ci.yml/badge.svg)](https://github.com/yafi-s/strata-journal/actions/workflows/ci.yml)
+
 **A dependency-free Rust key-value journal with atomic write batches and explicit recovery rules.**
 
 The interesting part of durable storage is the failure boundary. Strata encodes an
