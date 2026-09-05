@@ -14,8 +14,8 @@ The test suite truncates the last batch at **every byte boundary**, flips a bit 
 to verify recovery and lock release. Compaction keeps the live journal authoritative
 until a synchronized replacement is atomically renamed.
 
-Systems research project intended for studying embedded storage semantics; not a
-replacement for a production database.
+Systems research project, built with AI assistance. Intended for studying embedded
+storage semantics; not a replacement for a production database.
 
 ## Run it
 
