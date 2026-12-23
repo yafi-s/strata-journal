@@ -1,0 +1,17 @@
+# src/tests.rs from 0.2.0 (without the group commit tests) run against the version 1 algorithm behind the simulated filesystem
+test codec::tests::castagnoli_vector ... ok
+test tests::compaction_does_not_truncate_a_file_both_names_share ... FAILED
+test tests::journal_stored_as_a_value_is_not_evidence_about_the_outer_journal ... FAILED
+test tests::lost_sectors_in_unacknowledged_tail_do_not_brick_the_store ... FAILED
+test tests::process_death_during_compaction_rename_cannot_lose_later_batches ... FAILED
+test tests::short_write_fails_the_commit_and_leaves_a_recoverable_tail ... FAILED
+test tests::sim_crash_at_every_step_with_io_errors ... FAILED
+test tests::sim_detects_broken_filesystems ... ok
+test tests::state_recovered_after_failed_sync_is_really_durable ... FAILED
+test tests::torn_tail_whose_truncation_failed_to_sync_cannot_resurface ... FAILED
+test tests::v1_journals_upgrade_and_survive_a_crash_at_every_step ... ok
+test tests::v1_torn_tail_is_discarded_but_damaged_length_before_intact_data_is_refused ... FAILED
+test tests::bit_rot_in_a_final_batch_of_zeros_is_refused ... ok
+test tests::damage_to_acknowledged_groups_is_never_mistaken_for_a_torn_tail ... ok
+test tests::sim_crash_at_every_step ... FAILED
+test result: FAILED. 5 passed; 10 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.80s
