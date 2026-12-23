@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use strata_journal::{Mutation, Store};
+use strata_journal::{Mutation, SharedStore, Store};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 struct Temp(PathBuf);
@@ -175,4 +175,69 @@ fn io_failure_poisons_handle() {
     assert!(s.write_batch(vec![put("after", "no")]).is_err());
     drop(s);
     assert!(Store::open(&t.0).unwrap().get(b"before").unwrap().is_some());
+}
+
+#[test]
+fn compaction_is_not_limited_by_the_batch_size() {
+    let t = Temp::new();
+    let mut s = Store::open(&t.0).unwrap();
+    // 40 MiB live in 1 MiB batches, plus one value near the 16 MiB batch limit.
+    for i in 0..40u8 {
+        let batch = (0..8)
+            .map(|j| Mutation::Put(vec![i / 5, i, j], vec![i ^ j; 128 * 1024]))
+            .collect();
+        s.write_batch(batch).unwrap();
+        s.write_batch(vec![put("overwritten", &"x".repeat(64 * 1024))])
+            .unwrap();
+    }
+    let huge = vec![1; 16 * 1024 * 1024 - 64];
+    s.write_batch(vec![Mutation::Put(b"huge".to_vec(), huge.clone())])
+        .unwrap();
+    let before = s.stats().unwrap();
+    s.compact().unwrap();
+    let after = s.stats().unwrap();
+    assert!(after.log_bytes > 40 * 1024 * 1024);
+    assert!(after.log_bytes < before.log_bytes);
+    s.write_batch(vec![put("after", "yes")]).unwrap();
+    drop(s);
+    let s = Store::open(&t.0).unwrap();
+    assert_eq!(s.stats().unwrap().sequence, before.sequence + 1);
+    assert_eq!(s.stats().unwrap().keys, before.keys + 1);
+    assert_eq!(s.get(b"huge").unwrap(), Some(&huge[..]));
+    for i in 0..40u8 {
+        for j in 0..8 {
+            let value = s.get(&[i / 5, i, j]).unwrap().unwrap();
+            assert!(value.len() == 128 * 1024 && value.iter().all(|b| *b == i ^ j));
+        }
+    }
+}
+
+#[test]
+fn shared_store_reopens_with_everything_it_acknowledged() {
+    let t = Temp::new();
+    let store = SharedStore::from(Store::open(&t.0).unwrap());
+    std::thread::scope(|scope| {
+        for w in 0..8 {
+            let store = &store;
+            scope.spawn(move || {
+                for i in 0..50 {
+                    let key = format!("{w}/{i}");
+                    store.write_batch(vec![put(&key, &key)]).unwrap();
+                    // Read your own acknowledged write.
+                    assert!(store.get(key.as_bytes()).unwrap().is_some());
+                    if w == 0 && i % 20 == 0 {
+                        store.compact().unwrap();
+                    }
+                }
+            });
+        }
+    });
+    let stats = store.stats().unwrap();
+    assert_eq!((stats.sequence, stats.commits, stats.keys), (400, 400, 400));
+    assert!(stats.commit_syncs <= 400);
+    assert!(Store::open(&t.0).is_err());
+    drop(store);
+    let s = Store::open(&t.0).unwrap();
+    assert_eq!(s.stats().unwrap().sequence, 400);
+    assert_eq!(s.scan_prefix(b"3/", 100).unwrap().len(), 50);
 }

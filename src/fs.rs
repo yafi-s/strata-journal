@@ -14,7 +14,6 @@ pub(crate) trait Fs: Send + Sync {
     fn open(&self, name: &str) -> io::Result<Option<Box<dyn LogFile>>>;
     /// Create a new, empty file; an existing name is an error.
     fn create(&self, name: &str) -> io::Result<Box<dyn LogFile>>;
-    #[allow(dead_code)]
     /// Remove a name; a missing name is not an error.
     fn remove(&self, name: &str) -> io::Result<()>;
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;

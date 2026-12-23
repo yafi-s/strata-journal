@@ -17,7 +17,7 @@ use crate::fs::{Fs, LogFile};
 use crate::{Mutation, Store};
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 const SECTOR: usize = 512;
 type Sector = [u8; SECTOR];
@@ -193,8 +193,9 @@ struct State {
     crashed: bool,
     faults_per_mille: usize,
     injected: u64,
-    syncs: u64,
     sabotage: Sabotage,
+    fail_sync_in: Option<u32>,
+    shorten_write: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -213,6 +214,9 @@ fn eio() -> io::Error {
 impl State {
     /// Every state-changing call is one step, and any step can be the last.
     fn step(&mut self) -> io::Result<Fate> {
+        self.step_with(1)
+    }
+    fn step_with(&mut self, fault_weight: usize) -> io::Result<Fate> {
         if self.crashed {
             return Err(down());
         }
@@ -221,7 +225,8 @@ impl State {
             self.crashed = true;
             return Ok(Fate::Crash);
         }
-        if self.faults_per_mille > 0 && self.rng.below(1000) < self.faults_per_mille {
+        if self.faults_per_mille > 0 && self.rng.below(1000) < self.faults_per_mille * fault_weight
+        {
             self.injected += 1;
             return Ok(Fate::Fail);
         }
@@ -241,16 +246,28 @@ impl State {
     }
 }
 
+/// Lets a test stop a commit inside its sync, or make the leader panic there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gate {
+    Open,
+    Hold,
+    Panic,
+}
+
 #[derive(Clone)]
-pub(crate) struct SimFs(Arc<Mutex<State>>);
+pub(crate) struct SimFs(Arc<Mutex<State>>, Arc<(Mutex<Gate>, Condvar)>);
 struct SimFile {
     fs: SimFs,
     inode: usize,
 }
 
 impl SimFs {
+    fn from_state(state: State) -> Self {
+        let gate = Arc::new((Mutex::new(Gate::Open), Condvar::new()));
+        Self(Arc::new(Mutex::new(state)), gate)
+    }
     pub fn new(seed: u64) -> Self {
-        Self(Arc::new(Mutex::new(State {
+        Self::from_state(State {
             rng: Rng::new(seed),
             inodes: Vec::new(),
             dir: BTreeMap::new(),
@@ -261,9 +278,24 @@ impl SimFs {
             crashed: false,
             faults_per_mille: 0,
             injected: 0,
-            syncs: 0,
             sabotage: Sabotage::None,
-        })))
+            fail_sync_in: None,
+            shorten_write: false,
+        })
+    }
+    pub fn gate(&self, gate: Gate) {
+        *self.1 .0.lock().unwrap() = gate;
+        self.1 .1.notify_all();
+    }
+    pub fn fail_next_sync(&self) {
+        self.state().fail_sync_in = Some(0);
+    }
+    pub fn shorten_next_write(&self) {
+        self.state().shorten_write = true;
+    }
+    /// Let one more sync succeed, then fail the one after it.
+    pub fn after_next_sync_fail(&self) {
+        self.state().fail_sync_in = Some(1);
     }
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap()
@@ -278,6 +310,13 @@ impl SimFs {
         let index = s.inodes.len() - 1;
         s.dir.insert(name.into(), index);
         s.durable_dir.insert(name.into(), index);
+    }
+    /// Give one durable file a second durable name.
+    pub fn link(&self, from: &str, to: &str) {
+        let mut s = self.state();
+        let inode = s.dir[from];
+        s.dir.insert(to.into(), inode);
+        s.durable_dir.insert(to.into(), inode);
     }
     pub fn contents(&self, name: &str) -> Option<Vec<u8>> {
         let s = self.state();
@@ -299,9 +338,6 @@ impl SimFs {
     pub fn steps(&self) -> u64 {
         self.state().steps
     }
-    pub fn syncs(&self) -> u64 {
-        self.state().syncs
-    }
     fn injected(&self) -> u64 {
         self.state().injected
     }
@@ -313,7 +349,7 @@ impl SimFs {
         s.crash_at = None;
         s.crashed = false;
         s.faults_per_mille = 0;
-        SimFs(Arc::new(Mutex::new(s)))
+        Self::from_state(s)
     }
     /// One possible disk after losing power now; `self` is left untouched.
     pub fn power_loss(&self, seed: u64) -> SimFs {
@@ -333,7 +369,7 @@ impl SimFs {
         s.crash_at = None;
         s.crashed = false;
         s.faults_per_mille = 0;
-        SimFs(Arc::new(Mutex::new(s)))
+        Self::from_state(s)
     }
 }
 
@@ -424,6 +460,7 @@ impl LogFile for SimFile {
         let mut s = self.fs.state();
         let fate = s.step()?;
         let n = match fate {
+            Fate::Run if std::mem::take(&mut s.shorten_write) => buf.len() / 2,
             Fate::Run => buf.len(),
             Fate::Crash => s.rng.below(buf.len() + 1),
             // Half the injected failures write nothing, half are short.
@@ -451,9 +488,24 @@ impl LogFile for SimFile {
         }
     }
     fn sync(&self) -> io::Result<()> {
+        let mut gate = self.fs.1 .0.lock().unwrap();
+        while *gate == Gate::Hold {
+            gate = self.fs.1 .1.wait(gate).unwrap();
+        }
+        let explode = *gate == Gate::Panic;
+        drop(gate);
+        assert!(!explode, "requested by the test");
         let mut guard = self.fs.state();
         let s = &mut *guard;
-        match s.step()? {
+        let fate = match s.fail_sync_in.take() {
+            Some(0) => Fate::Fail,
+            countdown => {
+                s.fail_sync_in = countdown.map(|n| n - 1);
+                // Failed syncs have the subtlest recovery, so make them common.
+                s.step_with(5)?
+            }
+        };
+        match fate {
             // Partial completion is already one of the power-loss outcomes.
             Fate::Crash => return Err(down()),
             Fate::Fail => {
@@ -462,7 +514,6 @@ impl LogFile for SimFile {
             }
             Fate::Run => {}
         }
-        s.syncs += 1;
         if s.sabotage != Sabotage::IgnoreSync {
             s.inodes[self.inode].sync();
         }
@@ -473,7 +524,7 @@ impl LogFile for SimFile {
 /// What the journal is allowed to contain: every acknowledged batch, then some
 /// prefix of the batches that were in flight when an error or crash happened.
 #[derive(Clone, Default)]
-struct Model {
+pub(crate) struct Model {
     state: Map,
     sequence: u64,
     in_flight: Vec<Vec<Mutation>>,
@@ -589,15 +640,32 @@ fn workload(fs: &SimFs, seed: u64, actions: usize) -> Result<Model, String> {
     Ok(model)
 }
 
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub(crate) struct Tally {
     seeds: u64,
     crash_points: u64,
     crash_images: u64,
     recoveries: u64,
     injected_errors: u64,
-    violations: u64,
+    pub violations: u64,
     examples: BTreeMap<String, u64>,
+    quiet: bool,
+}
+impl std::fmt::Display for Tally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} seeds, {} crash points, {} crash states, {} recoveries checked, \
+             {} I/O errors injected, {} violations {:?}",
+            self.seeds,
+            self.crash_points,
+            self.crash_images,
+            self.recoveries,
+            self.injected_errors,
+            self.violations,
+            self.examples
+        )
+    }
 }
 impl Tally {
     fn note(&mut self, result: Result<(), String>, context: String) {
@@ -609,7 +677,7 @@ impl Tally {
                 .unwrap()
                 .trim()
                 .into();
-            if self.violations <= 3 {
+            if self.violations <= 3 && !self.quiet {
                 eprintln!("  {context}: {message}");
             }
             *self.examples.entry(class).or_default() += 1;
@@ -644,7 +712,10 @@ pub(crate) fn explore(
     sabotage: Sabotage,
 ) -> Tally {
     const IMAGES: u64 = 4;
-    let mut tally = Tally::default();
+    let mut tally = Tally {
+        quiet: sabotage != Sabotage::None,
+        ..Tally::default()
+    };
     let start = |seed| {
         let fs = SimFs::new(seed);
         fs.fail_rate(faults);
@@ -703,24 +774,4 @@ pub(crate) fn explore(
         }
     }
     tally
-}
-
-fn seeds(default: u64) -> u64 {
-    std::env::var("STRATA_SIM_SEEDS").map_or(default, |s| s.parse().unwrap())
-}
-
-#[test]
-#[ignore = "fails against the version 1 algorithm; see the next commit"]
-fn sim_crash_at_every_step() {
-    let tally = explore(0..seeds(12), 14, 0, Sabotage::None);
-    println!("power loss only: {tally:?}");
-    assert_eq!(tally.violations, 0);
-}
-
-#[test]
-#[ignore = "fails against the version 1 algorithm; see the next commit"]
-fn sim_crash_at_every_step_with_io_errors() {
-    let tally = explore(0..seeds(12), 14, 60, Sabotage::None);
-    println!("power loss + I/O errors: {tally:?}");
-    assert_eq!(tally.violations, 0);
 }
