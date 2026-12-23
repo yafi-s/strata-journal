@@ -2,13 +2,17 @@
 //! Single-process ownership is enforced by an advisory OS lock. Unix only.
 //! A failed write/sync poisons the handle: reopen to determine recovered state.
 mod codec;
+mod fs;
+#[cfg(test)]
+#[allow(dead_code)]
+mod sim;
 
 use codec::{crc32c, frame, invalid, Cursor, HEADER, MAGIC, MAX_FRAME};
+use fs::{Fs, LogFile, RealFs};
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
 
 #[cfg(not(unix))]
 compile_error!("strata-journal currently supports Unix filesystems only");
@@ -28,13 +32,39 @@ pub struct Stats {
 }
 
 pub struct Store {
-    dir: PathBuf,
-    _lock: File,
-    log: File,
+    fs: Arc<dyn Fs>,
+    log: Box<dyn LogFile>,
+    log_len: u64,
     data: BTreeMap<Vec<u8>, Vec<u8>>,
     sequence: u64,
     recovered_tail_bytes: u64,
     poisoned: bool,
+    // Last field: ownership is released only after the log is closed.
+    _lock: Box<dyn Send + Sync>,
+}
+
+fn write_all(file: &dyn LogFile, mut bytes: &[u8], mut offset: u64) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let n = file.write_at(bytes, offset)?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+fn read_exact(file: &dyn LogFile, mut bytes: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let n = file.read_at(bytes, offset)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        bytes = &mut bytes[n..];
+        offset += n as u64;
+    }
+    Ok(())
 }
 
 fn encode(sequence: u64, operations: &[Mutation]) -> io::Result<Vec<u8>> {
@@ -118,66 +148,40 @@ fn apply(data: &mut BTreeMap<Vec<u8>, Vec<u8>>, ops: Vec<Mutation>) {
 
 impl Store {
     pub fn open(directory: impl AsRef<Path>) -> io::Result<Self> {
-        let dir = directory.as_ref().to_path_buf();
-        // Requiring an existing directory avoids pretending we fsynced newly
-        // created ancestor directories. The caller owns directory provisioning.
-        if !dir.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "create the store directory first",
-            ));
-        }
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("LOCK"))?;
-        unsafe extern "C" {
-            fn flock(
-                fd: std::os::raw::c_int,
-                operation: std::os::raw::c_int,
-            ) -> std::os::raw::c_int;
-        }
-        // SAFETY: lock owns a live descriptor. LOCK_EX|LOCK_NB are 2|4 on the
-        // supported Linux/macOS targets. Dropping File releases the kernel lock.
-        if unsafe { flock(lock.as_raw_fd(), 2 | 4) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let path = dir.join("journal");
-        let fresh = !path.exists();
-        let mut log = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-        if fresh {
-            log.write_all(MAGIC)?;
-            log.sync_all()?;
-            File::open(&dir)?.sync_all()?;
-        }
+        Self::open_on(Arc::new(RealFs::new(directory.as_ref())?))
+    }
+
+    pub(crate) fn open_on(fs: Arc<dyn Fs>) -> io::Result<Self> {
+        let lock = fs.lock()?;
+        let log = match fs.open("journal")? {
+            Some(log) => log,
+            None => {
+                let log = fs.create("journal")?;
+                write_all(&*log, MAGIC, 0)?;
+                log.sync()?;
+                fs.sync_dir()?;
+                log
+            }
+        };
         let mut magic = [0u8; 8];
-        let length = log.metadata()?.len();
+        let length = log.len()?;
         // Only a prefix of the magic is recoverable during first creation.
         // A corrupt full header fails closed.
         if length < MAGIC.len() as u64 {
-            let mut partial = Vec::new();
-            log.read_to_end(&mut partial)?;
+            let mut partial = vec![0; length as usize];
+            read_exact(&*log, &mut partial, 0)?;
             if !MAGIC.starts_with(&partial) {
                 return Err(invalid("invalid partial journal header"));
             }
-            log.seek(SeekFrom::Start(0))?;
-            log.write_all(MAGIC)?;
-            log.sync_all()?;
-            File::open(&dir)?.sync_all()?;
+            write_all(&*log, MAGIC, 0)?;
+            log.sync()?;
+            fs.sync_dir()?;
         }
-        log.seek(SeekFrom::Start(0))?;
-        log.read_exact(&mut magic)?;
+        read_exact(&*log, &mut magic, 0)?;
         if &magic != MAGIC {
             return Err(invalid("unsupported journal format"));
         }
-        let length = log.metadata()?.len();
+        let length = log.len()?;
         let mut offset = 8u64;
         let mut sequence = None;
         let mut data = BTreeMap::new();
@@ -186,7 +190,7 @@ impl Store {
                 break;
             }
             let mut header = [0u8; HEADER];
-            log.read_exact(&mut header)?;
+            read_exact(&*log, &mut header, offset)?;
             let n = u32::from_le_bytes(header[0..4].try_into().unwrap());
             let complement = u32::from_le_bytes(header[4..8].try_into().unwrap());
             let crc = u32::from_le_bytes(header[8..12].try_into().unwrap());
@@ -198,7 +202,7 @@ impl Store {
                 break;
             }
             let mut payload = vec![0; n as usize];
-            log.read_exact(&mut payload)?;
+            read_exact(&*log, &mut payload, offset + HEADER as u64)?;
             if crc32c(&payload) != crc {
                 return Err(invalid("checksum mismatch"));
             }
@@ -215,13 +219,13 @@ impl Store {
         let recovered_tail_bytes = length - offset;
         if recovered_tail_bytes != 0 {
             log.set_len(offset)?;
-            log.sync_all()?;
+            log.sync()?;
         }
-        log.seek(SeekFrom::End(0))?;
         Ok(Self {
-            dir,
+            fs,
             _lock: lock,
             log,
+            log_len: offset,
             data,
             sequence: sequence.unwrap_or(0),
             recovered_tail_bytes,
@@ -255,8 +259,9 @@ impl Store {
             .ok_or_else(|| invalid("sequence exhausted"))?;
         let bytes = encode(next, &ops)?;
         self.poisoned = true;
-        self.log.write_all(&bytes)?;
-        self.log.sync_all()?;
+        write_all(&*self.log, &bytes, self.log_len)?;
+        self.log.sync()?;
+        self.log_len += bytes.len() as u64;
         apply(&mut self.data, ops);
         self.sequence = next;
         self.poisoned = false;
@@ -267,7 +272,7 @@ impl Store {
         Ok(Stats {
             sequence: self.sequence,
             keys: self.data.len(),
-            log_bytes: self.log.metadata()?.len(),
+            log_bytes: self.log_len,
             recovered_tail_bytes: self.recovered_tail_bytes,
         })
     }
@@ -292,21 +297,31 @@ impl Store {
             .map(|(k, v)| Mutation::Put(k.clone(), v.clone()))
             .collect();
         let bytes = encode(self.sequence, &ops)?;
-        let path = self.dir.join("journal.compacting");
         self.poisoned = true;
-        let mut replacement = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
-        replacement.write_all(MAGIC)?;
-        replacement.write_all(&bytes)?;
-        replacement.sync_all()?;
-        fs::rename(&path, self.dir.join("journal"))?;
-        File::open(&self.dir)?.sync_all()?;
+        let replacement = match self.fs.open("journal.compacting")? {
+            Some(file) => {
+                file.set_len(0)?;
+                file
+            }
+            None => self.fs.create("journal.compacting")?,
+        };
+        write_all(&*replacement, MAGIC, 0)?;
+        write_all(&*replacement, &bytes, MAGIC.len() as u64)?;
+        replacement.sync()?;
+        self.fs.rename("journal.compacting", "journal")?;
+        self.fs.sync_dir()?;
         self.log = replacement;
+        self.log_len = (MAGIC.len() + bytes.len()) as u64;
         self.poisoned = false;
+        Ok(())
+    }
+
+    // The simulator drives the same entry point before and after group commit.
+    #[cfg(test)]
+    pub(crate) fn write_batches(&mut self, batches: Vec<Vec<Mutation>>) -> io::Result<()> {
+        for ops in batches {
+            self.write_batch(ops)?;
+        }
         Ok(())
     }
 }
