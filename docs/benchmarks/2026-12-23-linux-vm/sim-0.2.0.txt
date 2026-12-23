@@ -1,0 +1,15 @@
+$ STRATA_SIM_SEEDS=300 cargo test --release --locked --lib sim_ -- --nocapture --test-threads=2
+
+running 3 tests
+power loss + I/O errors: 300 seeds, 15889 crash points, 63556 crash states, 322814 recoveries checked, 2089 I/O errors injected, 0 violations {}
+test tests::sim_crash_at_every_step_with_io_errors ... ok
+IgnoreSync: 6 seeds, 50 crash points, 200 crash states, 881 recoveries checked, 23 I/O errors injected, 803 violations {"lost acknowledged data": 482, "store refuses to open": 321}
+IgnoreDirSync: 6 seeds, 340 crash points, 1360 crash states, 8325 recoveries checked, 33 I/O errors injected, 4215 violations {"lost acknowledged data": 4215}
+IgnoreRewrite: 6 seeds, 263 crash points, 1052 crash states, 5737 recoveries checked, 31 I/O errors injected, 75 violations {"lost acknowledged data": 63, "store refuses to open": 12}
+test tests::sim_detects_broken_filesystems ... ok
+test tests::sim_crash_at_every_step has been running for over 60 seconds
+power loss only: 300 seeds, 13558 crash points, 54232 crash states, 268156 recoveries checked, 0 I/O errors injected, 0 violations {}
+test tests::sim_crash_at_every_step ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 62.05s
+

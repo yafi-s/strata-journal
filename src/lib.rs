@@ -67,7 +67,11 @@ impl std::fmt::Display for UncertainCommit {
         write!(f, "uncertain commit outcome: {}", self.source)
     }
 }
-impl std::error::Error for UncertainCommit {}
+impl std::error::Error for UncertainCommit {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.source)
+    }
+}
 
 /// True when `error` means a batch may or may not have been committed.
 /// Any other error from a write means it definitely was not.

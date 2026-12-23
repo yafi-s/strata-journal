@@ -19,3 +19,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Crash simulator, more seeds
+        run: cargo test --release --locked --lib sim_ -- --nocapture
+        env:
+          STRATA_SIM_SEEDS: 50

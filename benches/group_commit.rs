@@ -1,5 +1,6 @@
 //! Durable commit throughput and latency against writer count: one sync per
 //! batch behind a mutex, versus group commit. Prints JSON lines.
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -111,6 +112,7 @@ fn main() {
     let time = Duration::from_millis(env("STRATA_BENCH_MS", 1000));
     let rounds = env("STRATA_BENCH_ROUNDS", 5);
     println!("{{\"filesystem\":\"{kind}\",\"mount\":\"{options}\",\"value_bytes\":{VALUE},\"ms_per_cell\":{},\"rounds\":{rounds}}}", time.as_millis());
+    let mut table: BTreeMap<(usize, &str), Vec<[f64; 4]>> = BTreeMap::new();
     for round in 0..rounds {
         raw_sync(&root, time / 2);
         for writers in [1usize, 2, 4, 8, 16, 32, 64] {
@@ -136,6 +138,12 @@ fn main() {
                     (elapsed, samples, stats)
                 };
                 assert_eq!(stats.commits, samples.len() as u64);
+                table.entry((writers, mode)).or_default().push([
+                    stats.commits as f64 / elapsed,
+                    percentile(&samples, 0.5),
+                    percentile(&samples, 0.99),
+                    stats.commit_syncs as f64 / stats.commits as f64,
+                ]);
                 println!(
                     "{{\"round\":{round},\"writers\":{writers},\"mode\":\"{mode}\",\"commits\":{},\"commits_per_sec\":{:.0},\"p50_us\":{:.1},\"p99_us\":{:.1},\"syncs_per_batch\":{:.4}}}",
                     stats.commits,
@@ -149,4 +157,22 @@ fn main() {
         }
     }
     fs::remove_dir_all(root).unwrap();
+    eprintln!("median (min-max) of {rounds} rounds");
+    eprintln!("| Writers | Mode | Commits/s | p50 us | p99 us | Syncs/batch |");
+    for ((writers, mode), rows) in table {
+        let cell = |column: usize, digits: usize| {
+            let mut values: Vec<f64> = rows.iter().map(|row| row[column]).collect();
+            values.sort_by(f64::total_cmp);
+            let (low, high) = (values[0], values[values.len() - 1]);
+            let median = values[values.len() / 2];
+            format!("{median:.digits$} ({low:.digits$}-{high:.digits$})")
+        };
+        eprintln!(
+            "| {writers} | {mode} | {} | {} | {} | {} |",
+            cell(0, 0),
+            cell(1, 0),
+            cell(2, 0),
+            cell(3, 3)
+        );
+    }
 }
